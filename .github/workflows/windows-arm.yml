@@ -1,0 +1,253 @@
+name: Test Windows ARM64 Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Skip tests"
+        type: boolean
+        default: true
+
+jobs:
+  test-windows-arm64:
+    runs-on: windows-2019
+    
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      
+    steps:
+      - name: Enable Git long paths
+        shell: powershell
+        run: |
+          Write-Host "Enabling git core.longpaths..."
+          git config --system core.longpaths true
+          $longpaths = git config --system --get core.longpaths
+          Write-Host "core.longpaths is set to: $longpaths"
+          if ($longpaths -ne "true") {
+            throw "Failed to enable git long paths"
+          }
+
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.1.43
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Rust
+        shell: powershell
+        run: |
+          Invoke-WebRequest https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gnu/rustup-init.exe -OutFile rustup-init.exe
+          .\rustup-init.exe -y --default-toolchain stable --profile minimal
+          Remove-Item rustup-init.exe
+
+      - name: Setup Rust Path and Install ARM64 Target
+        shell: powershell
+        run: |
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          echo "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          
+          # Verify rust is available
+          rustc --version
+          
+          # Add ARM64 target
+          rustup target add aarch64-pc-windows-msvc
+          
+          # List installed targets
+          rustup target list --installed
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-rust-aarch64-${{ hashFiles('**/Cargo.lock') }}
+          cache-directories: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/aarch64-pc-windows-msvc
+            screenpipe-app-tauri/src-tauri/target
+          shared-key: "rust-cache-aarch64-pc-windows-msvc"
+
+      - name: Install frontend dependencies
+        working-directory: ./screenpipe-app-tauri
+        run: bun install
+
+      - name: Install vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: "7adc2e4d49e8d0efc07a369079faa6bc3dbb90f3"
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+
+      - name: Install 7zip
+        shell: powershell
+        run: |
+          $7zipUrl = "https://7-zip.org/a/7z2301-x64.exe"
+          $7zipInstaller = "7z-installer.exe"
+          Invoke-WebRequest -Uri $7zipUrl -OutFile $7zipInstaller
+          Start-Process -FilePath .\$7zipInstaller -Args "/S" -Wait
+          Remove-Item $7zipInstaller
+          echo "C:\Program Files\7-Zip" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install LLVM for ARM64 cross-compilation
+        shell: powershell
+        run: |
+          $llvmPath = "C:\Program Files\LLVM"
+          if (!(Test-Path $llvmPath)) {
+            New-Item -ItemType Directory -Force -Path $llvmPath | Out-Null
+          }
+
+          $installerUrl = "https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/LLVM-17.0.6-win64.exe"
+          $installerPath = Join-Path $env:TEMP "LLVM-installer.exe"
+
+          Write-Host "Downloading LLVM installer..."
+          Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+
+          Write-Host "Installing LLVM..."
+          Start-Process -FilePath $installerPath -ArgumentList "/S","/D=$llvmPath" -Wait -NoNewWindow
+
+          Remove-Item $installerPath -Force
+
+          # Add LLVM to PATH
+          echo "$llvmPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$llvmPath\bin;$env:PATH"
+          
+          # Set LIBCLANG_PATH
+          echo "LIBCLANG_PATH=$llvmPath\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install wget
+        shell: powershell
+        run: |
+          if (Test-Path Alias:wget) {
+            Remove-Item Alias:wget -Force
+          }
+          $wgetDir = "C:\wget"
+          New-Item -ItemType Directory -Force -Path $wgetDir
+          $wgetUrl = "https://eternallybored.org/misc/wget/releases/wget-1.21.4-win64.zip"
+          $wgetZip = "$wgetDir\wget.zip"
+          Invoke-WebRequest -Uri $wgetUrl -OutFile $wgetZip
+          Expand-Archive -Path $wgetZip -DestinationPath $wgetDir -Force
+          Remove-Item $wgetZip
+          $env:Path = "$wgetDir;$env:Path"
+          echo "$wgetDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Test wget
+        shell: powershell
+        run: |
+          $wgetPath = Get-Command wget -ErrorAction SilentlyContinue
+          if ($wgetPath) {
+            Write-Host "wget found at: $($wgetPath.Source)"
+            & wget --version
+          } else {
+            Write-Host "wget not found in PATH"
+            exit 1
+          }
+
+      - name: Run pre_build.js (may fail for ARM64)
+        continue-on-error: true
+        env:
+          SKIP_SCREENPIPE_SETUP: true
+        working-directory: ./screenpipe-app-tauri
+        run: |
+          Write-Host "Running pre_build.js - this may fail for ARM64 deps"
+          bun ./scripts/pre_build.js
+
+      - name: Test Build CLI for ARM64
+        shell: powershell
+        env:
+          CARGO_BUILD_TARGET: aarch64-pc-windows-msvc
+          CARGO_PROFILE_RELEASE_STRIP: none
+          CARGO_PROFILE_RELEASE_PANIC: abort
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: 2
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          Write-Host "Building for ARM64 Windows..."
+          Write-Host "Current directory: $(Get-Location)"
+          Write-Host "Cargo version: $(cargo --version)"
+          Write-Host "Target: aarch64-pc-windows-msvc"
+          
+          # Try building just the core library first
+          cargo build --release --target aarch64-pc-windows-msvc -p screenpipe-core --no-default-features
+          
+          # Then try the server (this might fail due to dependencies)
+          Write-Host "Attempting full server build..."
+          cargo build --release --target aarch64-pc-windows-msvc -p screenpipe-server --no-default-features
+
+      - name: Test Tauri Build for ARM64
+        if: success()
+        uses: tauri-apps/tauri-action@v0.5.17
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_BUILD_TARGET: aarch64-pc-windows-msvc
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+        with:
+          args: --target aarch64-pc-windows-msvc
+          projectPath: "./screenpipe-app-tauri"
+          tauriScript: bunx tauri
+
+      - name: Check Build Artifacts
+        shell: powershell
+        run: |
+          Write-Host "Checking for ARM64 build artifacts..."
+          
+          # Check for CLI binary
+          $cliBinary = "target\aarch64-pc-windows-msvc\release\screenpipe.exe"
+          if (Test-Path $cliBinary) {
+            Write-Host "✓ CLI binary found: $cliBinary"
+            Write-Host "  Size: $((Get-Item $cliBinary).Length / 1MB) MB"
+          } else {
+            Write-Host "✗ CLI binary not found at $cliBinary"
+          }
+          
+          # Check for Tauri artifacts
+          $tauriOut = "screenpipe-app-tauri\src-tauri\target\aarch64-pc-windows-msvc\release"
+          if (Test-Path $tauriOut) {
+            Write-Host "✓ Tauri output directory found"
+            Get-ChildItem $tauriOut -Filter "*.exe" | ForEach-Object {
+              Write-Host "  - $($_.Name) ($($_.Length / 1MB) MB)"
+            }
+          } else {
+            Write-Host "✗ Tauri output directory not found"
+          }
+          
+          # List all exe files in target
+          Write-Host "`nAll .exe files in target directory:"
+          Get-ChildItem -Path target -Recurse -Filter "*.exe" | ForEach-Object {
+            Write-Host "  $($_.FullName)"
+          }
+
+      - name: Upload ARM64 Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-test-artifacts
+          path: |
+            target/aarch64-pc-windows-msvc/release/*.exe
+            screenpipe-app-tauri/src-tauri/target/aarch64-pc-windows-msvc/release/bundle/
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        shell: powershell
+        run: |
+          Write-Host "====== Build Summary ======"
+          Write-Host "This was a test build for Windows ARM64 (aarch64-pc-windows-msvc)"
+          Write-Host ""
+          Write-Host "Known issues:"
+          Write-Host "- Some dependencies may not support ARM64"
+          Write-Host "- MKL is not available for ARM64"
+          Write-Host "- Some native dependencies might be missing"
+          Write-Host ""
+          Write-Host "Check the artifacts for any successfully built binaries"
