@@ -10,7 +10,7 @@ on:
 
 jobs:
   test-windows-arm64:
-    runs-on: windows-2019
+    runs-on: windows-2022
     
     env:
       CARGO_TERM_COLOR: always
