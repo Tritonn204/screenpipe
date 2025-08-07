@@ -146,7 +146,7 @@ jobs:
           $wgetPath = Get-Command wget -ErrorAction SilentlyContinue
           if ($wgetPath) {
             Write-Host "wget found at: $($wgetPath.Source)"
-            & wget --version
+            & wget --help
           } else {
             Write-Host "wget not found in PATH"
             exit 1
