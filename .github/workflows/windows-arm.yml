@@ -1,7 +1,6 @@
 name: Test Windows ARM64 Build
 
 on:
-  push: {}
   workflow_dispatch:
     inputs:
       skip_tests:
